@@ -170,9 +170,39 @@ impl ResponsesWsClient {
         let mut pending_steer = false;
         let mut steer_accepted_awaiting_continuation = false;
         let mut steered_from_id: Option<String> = None;
+        let mut queued_steers: Vec<String> = Vec::new();
+        let mut deferred_completed: Option<(TurnResult, Instant)> = None;
 
         loop {
-            let next_msg = if let Some(rx) = steer_rx.as_deref_mut() {
+            let next_msg = if let Some((_, seen_at)) = &deferred_completed {
+                let remaining = Duration::from_millis(350)
+                    .saturating_sub(seen_at.elapsed());
+                if remaining.is_zero() {
+                    let (turn, _) = deferred_completed.take().unwrap();
+                    eprintln!(
+                        "[ws] no steered continuation after 350ms; completing response id={}",
+                        turn.response.id
+                    );
+                    if turn.streamed_text && on_delta.is_none() {
+                        println!();
+                    }
+                    return Ok(turn);
+                }
+                match tokio::time::timeout(remaining, self.socket.next()).await {
+                    Ok(ws_item) => WsOrSteer::Ws(ws_item),
+                    Err(_) => {
+                        let (turn, _) = deferred_completed.take().unwrap();
+                        eprintln!(
+                            "[ws] no steered continuation after 350ms; completing response id={}",
+                            turn.response.id
+                        );
+                        if turn.streamed_text && on_delta.is_none() {
+                            println!();
+                        }
+                        return Ok(turn);
+                    }
+                }
+            } else if let Some(rx) = steer_rx.as_deref_mut() {
                 tokio::select! {
                     biased;
                     ws_item = self.socket.next() => WsOrSteer::Ws(ws_item),
@@ -199,7 +229,8 @@ impl ResponsesWsClient {
                         steered_from_id = Some(resp_id.clone());
                         eprintln!("[ws] send response.steer prev={resp_id} text={trimmed:?}");
                     } else {
-                        eprintln!("[ws] steer ignored (no response.created yet): {trimmed:?}");
+                        eprintln!("[ws] buffering steer until response.created: {trimmed:?}");
+                        queued_steers.push(trimmed.to_string());
                     }
                 }
                 WsOrSteer::Steer(None) => {
@@ -239,11 +270,24 @@ impl ResponsesWsClient {
                                     eprintln!("[ws] steered continuation started id={id}");
                                     steer_accepted_awaiting_continuation = false;
                                     steered_from_id = None;
+                                    deferred_completed = None;
                                     sent_at = Instant::now();
                                     first_token_ms = None;
                                     streamed_text = false;
                                 }
                                 active_response_id = Some(id.to_string());
+                                if !queued_steers.is_empty() {
+                                    let combined = std::mem::take(&mut queued_steers).join(" ");
+                                    let steer = ResponseSteerEvent {
+                                        kind: "response.steer",
+                                        previous_response_id: id.to_string(),
+                                        input: Value::String(combined.clone()),
+                                    };
+                                    self.send_json(&steer).await?;
+                                    pending_steer = true;
+                                    steered_from_id = Some(id.to_string());
+                                    eprintln!("[ws] flushed queued response.steer prev={id} text={combined:?}");
+                                }
                             }
                         }
                         "response.output_text.delta" => {
@@ -322,10 +366,22 @@ impl ResponsesWsClient {
                                 event.get("response").cloned().unwrap_or(Value::Null),
                             )
                             .context("failed to parse completed response")?;
+                            let rsn_tokens = resp
+                                .usage
+                                .as_ref()
+                                .map(|u| u.output_tokens_details.reasoning_tokens)
+                                .unwrap_or(0);
+                            let out_tokens = resp
+                                .usage
+                                .as_ref()
+                                .map(|u| u.output_tokens)
+                                .unwrap_or(0);
                             eprintln!(
-                                "[ws] recv response.completed id={} items={} model_ms={:.0} ttft_ms={:.0}",
+                                "[ws] recv response.completed id={} items={} out={} rsn={} model_ms={:.0} ttft_ms={:.0}",
                                 resp.id,
                                 resp.output.len(),
+                                out_tokens,
+                                rsn_tokens,
                                 model_ms,
                                 ttft_ms
                             );
@@ -333,12 +389,18 @@ impl ResponsesWsClient {
                                 && steered_from_id.as_deref() == Some(resp.id.as_str())
                             {
                                 eprintln!(
-                                    "[ws] skipping pre-steer response.completed id={}; waiting for steered continuation",
+                                    "[ws] response.completed id={} after steer.accepted; waiting up to 350ms for continuation",
                                     resp.id
                                 );
-                                sent_at = Instant::now();
-                                first_token_ms = None;
-                                streamed_text = false;
+                                deferred_completed = Some((
+                                    TurnResult {
+                                        response: resp,
+                                        ttft_ms,
+                                        model_ms,
+                                        streamed_text,
+                                    },
+                                    Instant::now(),
+                                ));
                                 continue;
                             }
                             if streamed_text && on_delta.is_none() {
@@ -601,6 +663,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(turn.response.id, "resp_steered");
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_steer_buffered_before_created_and_inplace_completion_does_not_hang() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            let _ = ws.next().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_inplace" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let steer_msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            assert_eq!(steer_msg["type"], "response.steer");
+            assert_eq!(steer_msg["previous_response_id"], "resp_inplace");
+            assert_eq!(steer_msg["input"], "go to my profile");
+
+            ws.send(Message::Text(
+                serde_json::json!({ "type": "response.steer.accepted" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // Server completes the steered response in-place with the same id (no second response.created).
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_inplace",
+                        "service_tier": "fast",
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 500,
+                            "output_tokens": 12,
+                            "input_tokens_details": { "cached_tokens": 400 },
+                            "output_tokens_details": { "reasoning_tokens": 0 }
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        });
+
+        let cfg = SessionConfig::with_default_tools(
+            format!("ws://{addr}"),
+            "test-key".into(),
+            "gpt-6.1-terra".into(),
+            Some("fast".into()),
+            Some("none".into()),
+            "test".into(),
+        );
+        let mut client = ResponsesWsClient::connect(cfg).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Send steer BEFORE response.created arrives
+        let _ = tx.send("go to my profile".into());
+
+        let turn = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.run_turn(None, serde_json::json!("find post"), Some(&mut rx), None),
+        )
+        .await
+        .expect("must not hang on in-place steer completion")
+        .unwrap();
+        assert_eq!(turn.response.id, "resp_inplace");
         client.close().await;
         server.await.unwrap();
     }

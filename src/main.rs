@@ -1557,6 +1557,7 @@ impl UiSink for IpcSink<'_> {
             "patches": metric.patches,
             "cache_pct": metric.cache_hit_pct().round(),
             "input_tokens": metric.input_tokens,
+            "rsn_tokens": metric.reasoning_tokens,
         }));
     }
 
