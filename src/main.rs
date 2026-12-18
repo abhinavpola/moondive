@@ -217,15 +217,15 @@ struct RunArgs {
     max_steps: usize,
 
     /// Duration in ms for model `wait` actions.
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 200)]
     wait_ms: u64,
 
     /// Delay in ms after each executed action inside a batch.
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 20)]
     step_delay_ms: u64,
 
     /// Max adaptive settling wait in ms after an action batch before capturing the next frame.
-    #[arg(long, default_value_t = 220)]
+    #[arg(long, default_value_t = 140)]
     settle_ms: u64,
 
     /// Optional directory to save telemetry.jsonl and captured frames.
@@ -956,6 +956,37 @@ fn default_true() -> bool {
     true
 }
 
+fn is_ignorable_filler(text: &str, is_busy: bool) -> bool {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    const ALWAYS_FILLERS: &[&str] = &[
+        "uh", "um", "umm", "uhh", "hm", "hmm", "hmmm", "mm", "mmm", "mhm", "ah", "ahh", "er",
+        "erm", "oh", "huh",
+    ];
+    if words.iter().all(|w| ALWAYS_FILLERS.contains(w)) {
+        return true;
+    }
+    if is_busy && words.len() == 1 {
+        const BUSY_BACKCHANNELS: &[&str] = &["yeah", "yep", "yup", "ok", "okay", "right", "cool", "nice", "well", "so"];
+        if BUSY_BACKCHANNELS.contains(&words[0]) {
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_turn_events(
     events_res: Result<Vec<turn::TurnEvent>>,
     pk_tx: &std::sync::mpsc::Sender<ParakeetJob>,
@@ -1116,7 +1147,10 @@ async fn cmd_agent(opts: RunArgs) -> Result<()> {
                 "spec_hit": spec_hit,
             }));
             if auto_submit && !text.is_empty() {
-                if busy_stt.load(std::sync::atomic::Ordering::Acquire) {
+                let is_busy = busy_stt.load(std::sync::atomic::Ordering::Acquire);
+                if is_ignorable_filler(&text, is_busy) {
+                    eprintln!("[stt] ignored filler transcript (busy={is_busy}): {text:?}");
+                } else if is_busy {
                     eprintln!("[stt] agent busy -> routing transcript to steer_tx");
                     let _ = steer_tx_stt.send(text);
                 } else {
@@ -1694,7 +1728,16 @@ async fn execute_task<S: UiSink>(
 
             let prev_hash = frame.frame_hash;
             let mut ran_non_screenshot = false;
+            let mut prev_was_wait = false;
             for action in &actions {
+                if matches!(action, ComputerAction::Wait {}) {
+                    if prev_was_wait {
+                        continue;
+                    }
+                    prev_was_wait = true;
+                } else {
+                    prev_was_wait = false;
+                }
                 if !matches!(action, ComputerAction::Screenshot {}) {
                     ran_non_screenshot = true;
                 }

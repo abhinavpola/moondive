@@ -474,8 +474,8 @@ impl ScreenCapturer {
     fn grab_raw(&mut self, settle: Option<(Instant, u64, Duration)>) -> Result<Grabbed> {
         if let Some(stream) = &self.stream {
             let f = if let Some((since, prev_hash, max_wait)) = settle {
-                let first_change = max_wait.min(Duration::from_millis(120));
-                let quiet = Duration::from_millis(36);
+                let first_change = max_wait.min(Duration::from_millis(80));
+                let quiet = Duration::from_millis(25);
                 stream.wait_settled(since, prev_hash, first_change, quiet, max_wait)?
             } else {
                 stream.latest_frame()?

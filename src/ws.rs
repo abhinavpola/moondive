@@ -17,6 +17,7 @@ use crate::protocol::{
 
 pub const DEFAULT_WS_URL: &str = "wss://api.openai.com/v1/responses";
 const MAX_WS_AGE: Duration = Duration::from_secs(55 * 60);
+const TURN_STALL_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub struct TurnResult {
     pub response: ResponseObject,
@@ -203,13 +204,41 @@ impl ResponsesWsClient {
                     }
                 }
             } else if let Some(rx) = steer_rx.as_deref_mut() {
-                tokio::select! {
-                    biased;
-                    ws_item = self.socket.next() => WsOrSteer::Ws(ws_item),
-                    steer_line = rx.recv() => WsOrSteer::Steer(steer_line),
+                match tokio::time::timeout(TURN_STALL_TIMEOUT, async {
+                    tokio::select! {
+                        biased;
+                        ws_item = self.socket.next() => WsOrSteer::Ws(ws_item),
+                        steer_line = rx.recv() => WsOrSteer::Steer(steer_line),
+                    }
+                })
+                .await
+                {
+                    Ok(item) => item,
+                    Err(_) => {
+                        eprintln!(
+                            "[ws] turn stalled (no server event for {}s)",
+                            TURN_STALL_TIMEOUT.as_secs()
+                        );
+                        bail!(
+                            "WebSocket turn stalled (no server event for {}s)",
+                            TURN_STALL_TIMEOUT.as_secs()
+                        );
+                    }
                 }
             } else {
-                WsOrSteer::Ws(self.socket.next().await)
+                match tokio::time::timeout(TURN_STALL_TIMEOUT, self.socket.next()).await {
+                    Ok(ws_item) => WsOrSteer::Ws(ws_item),
+                    Err(_) => {
+                        eprintln!(
+                            "[ws] turn stalled (no server event for {}s)",
+                            TURN_STALL_TIMEOUT.as_secs()
+                        );
+                        bail!(
+                            "WebSocket turn stalled (no server event for {}s)",
+                            TURN_STALL_TIMEOUT.as_secs()
+                        );
+                    }
+                }
             };
 
             match next_msg {
