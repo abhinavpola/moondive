@@ -56,6 +56,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
   <string>Moondive uses the microphone for local on-device voice commands and live steering.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Moondive uses on-device Apple SpeechAnalyzer for low-latency voice control.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Moondive uses Apple Events to inspect and automate browser tabs and focus windows cleanly.</string>
 </dict>
 </plist>
 EOF

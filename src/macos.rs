@@ -621,24 +621,152 @@ fn post_key(keycode: u16, down: bool, flags: u64) {
 
 #[cfg(target_os = "macos")]
 fn post_unicode_text(text: &str) {
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    for chunk in utf16.chunks(20) {
-        unsafe {
-            let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
-            if !down.is_null() {
-                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventPost(K_CG_HID_EVENT_TAP, down);
-                CFRelease(down);
+    let mut utf16_buf = [0_u16; 2];
+    for ch in text.chars() {
+        if let Some((kc, shift)) = char_to_macos_keycode(ch) {
+            let flags = if shift { FLAG_SHIFT } else { 0 };
+            let encoded = ch.encode_utf16(&mut utf16_buf);
+            unsafe {
+                let down = CGEventCreateKeyboardEvent(std::ptr::null(), kc, true);
+                if !down.is_null() {
+                    CGEventSetFlags(down, flags);
+                    if !matches!(ch, '\n' | '\r' | '\t') {
+                        CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
+                    }
+                    CGEventPost(K_CG_HID_EVENT_TAP, down);
+                    CFRelease(down);
+                }
+                let up = CGEventCreateKeyboardEvent(std::ptr::null(), kc, false);
+                if !up.is_null() {
+                    CGEventSetFlags(up, flags);
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CFRelease(up);
+                }
             }
-            let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
-            if !up.is_null() {
-                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-                CGEventPost(K_CG_HID_EVENT_TAP, up);
-                CFRelease(up);
+            thread::sleep(Duration::from_millis(2));
+        } else {
+            let encoded = ch.encode_utf16(&mut utf16_buf);
+            unsafe {
+                let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
+                if !down.is_null() {
+                    CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
+                    CGEventPost(K_CG_HID_EVENT_TAP, down);
+                    CFRelease(down);
+                }
+                let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+                if !up.is_null() {
+                    CGEventKeyboardSetUnicodeString(up, encoded.len(), encoded.as_ptr());
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CFRelease(up);
+                }
             }
+            thread::sleep(Duration::from_millis(4));
         }
-        thread::sleep(Duration::from_millis(6));
     }
+}
+
+pub fn char_to_macos_keycode(ch: char) -> Option<(u16, bool)> {
+    let code = match ch {
+        'a' => (0x00, false),
+        'A' => (0x00, true),
+        's' => (0x01, false),
+        'S' => (0x01, true),
+        'd' => (0x02, false),
+        'D' => (0x02, true),
+        'f' => (0x03, false),
+        'F' => (0x03, true),
+        'h' => (0x04, false),
+        'H' => (0x04, true),
+        'g' => (0x05, false),
+        'G' => (0x05, true),
+        'z' => (0x06, false),
+        'Z' => (0x06, true),
+        'x' => (0x07, false),
+        'X' => (0x07, true),
+        'c' => (0x08, false),
+        'C' => (0x08, true),
+        'v' => (0x09, false),
+        'V' => (0x09, true),
+        'b' => (0x0B, false),
+        'B' => (0x0B, true),
+        'q' => (0x0C, false),
+        'Q' => (0x0C, true),
+        'w' => (0x0D, false),
+        'W' => (0x0D, true),
+        'e' => (0x0E, false),
+        'E' => (0x0E, true),
+        'r' => (0x0F, false),
+        'R' => (0x0F, true),
+        'y' => (0x10, false),
+        'Y' => (0x10, true),
+        't' => (0x11, false),
+        'T' => (0x11, true),
+        '1' => (0x12, false),
+        '!' => (0x12, true),
+        '2' => (0x13, false),
+        '@' => (0x13, true),
+        '3' => (0x14, false),
+        '#' => (0x14, true),
+        '4' => (0x15, false),
+        '$' => (0x15, true),
+        '6' => (0x16, false),
+        '^' => (0x16, true),
+        '5' => (0x17, false),
+        '%' => (0x17, true),
+        '=' => (0x18, false),
+        '+' => (0x18, true),
+        '9' => (0x19, false),
+        '(' => (0x19, true),
+        '7' => (0x1A, false),
+        '&' => (0x1A, true),
+        '-' => (0x1B, false),
+        '_' => (0x1B, true),
+        '8' => (0x1C, false),
+        '*' => (0x1C, true),
+        '0' => (0x1D, false),
+        ')' => (0x1D, true),
+        ']' => (0x1E, false),
+        '}' => (0x1E, true),
+        'o' => (0x1F, false),
+        'O' => (0x1F, true),
+        'u' => (0x20, false),
+        'U' => (0x20, true),
+        '[' => (0x21, false),
+        '{' => (0x21, true),
+        'i' => (0x22, false),
+        'I' => (0x22, true),
+        'p' => (0x23, false),
+        'P' => (0x23, true),
+        '\n' | '\r' => (0x24, false),
+        'l' => (0x25, false),
+        'L' => (0x25, true),
+        'j' => (0x26, false),
+        'J' => (0x26, true),
+        '\'' => (0x27, false),
+        '"' => (0x27, true),
+        'k' => (0x28, false),
+        'K' => (0x28, true),
+        ';' => (0x29, false),
+        ':' => (0x29, true),
+        '\\' => (0x2A, false),
+        '|' => (0x2A, true),
+        ',' => (0x2B, false),
+        '<' => (0x2B, true),
+        '/' => (0x2C, false),
+        '?' => (0x2C, true),
+        'n' => (0x2D, false),
+        'N' => (0x2D, true),
+        'm' => (0x2E, false),
+        'M' => (0x2E, true),
+        '.' => (0x2F, false),
+        '>' => (0x2F, true),
+        '\t' => (0x30, false),
+        ' ' => (0x31, false),
+        '`' => (0x32, false),
+        '~' => (0x32, true),
+        _ => return None,
+    };
+    Some(code)
 }
 
 #[cfg(target_os = "macos")]
@@ -814,5 +942,17 @@ mod tests {
             keys: vec!["CMD".into(), "C".into()],
         };
         assert!(is_potentially_destructive(&copy).is_none());
+    }
+
+    #[test]
+    fn maps_ascii_chars_to_virtual_keycodes() {
+        assert_eq!(char_to_macos_keycode('g'), Some((0x05, false)));
+        assert_eq!(char_to_macos_keycode('G'), Some((0x05, true)));
+        assert_eq!(char_to_macos_keycode('-'), Some((0x1B, false)));
+        assert_eq!(char_to_macos_keycode('5'), Some((0x17, false)));
+        assert_eq!(char_to_macos_keycode(':'), Some((0x29, true)));
+        assert_eq!(char_to_macos_keycode('/'), Some((0x2C, false)));
+        assert_eq!(char_to_macos_keycode('\n'), Some((0x24, false)));
+        assert_eq!(char_to_macos_keycode('🚀'), None);
     }
 }

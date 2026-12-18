@@ -5,6 +5,7 @@ mod memory;
 mod protocol;
 mod stt;
 mod telemetry;
+mod tools;
 mod turn;
 mod ws;
 
@@ -17,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::ax::inspect_focused_ui;
+use crate::ax::{
+    AxSession, focus_app_or_window, format_windows, inspect_focused_ui, list_windows,
+};
 use crate::capture::{CapturedFrame, ImageFormat, ScreenCapturer, patches_for_size};
 use crate::macos::{
     ExecOptions, PreemptionGuard, execute_action, has_accessibility_permission,
@@ -732,12 +735,13 @@ fn cmd_bench(iters: usize) -> Result<()> {
 
 fn build_instructions(img_w: u32, img_h: u32) -> String {
     let mut base = format!(
-        "You are Moondive, a fast macOS desktop agent controlling the computer via the computer tool. \
-         Screenshots are {img_w}x{img_h} pixels; return exact pixel coordinates in this image space. \
-         Use macOS shortcuts with CMD (e.g. CMD+SPACE for Spotlight, CMD+L for browser address bar, CMD+C/V/W/T). \
-         Minimize turns by batching predictable sequential actions in one computer_call (for example: click a field, type text, press ENTER). \
-         You also have `inspect_ui` (macOS Accessibility tree with exact element centers), `inspect_crop` (1:1 zoomed crop for tiny text), and `save_note` (durable user preferences). Use `inspect_ui` or `inspect_crop` whenever text is small or a click target is ambiguous. \
-         When the task is finished or blocked, stop issuing tool calls and give a concise final answer."
+        "You are Moondive, a fast macOS desktop agent. Pick the highest-reliability, lowest-latency tool for each step:\n\
+         1. `browser`: PREFERRED for websites & web apps in Brave/Chrome/Safari (list `tabs`, `navigate` directly to URLs, `snapshot` for DOM refs & full page text, `fill` for React/search inputs with readback, `click` by ref/text, `eval_js`). Never retry broken pixel-clicking on a web input when `browser` can fill or click it directly.\n\
+         2. `run_shell`: PREFERRED for querying public APIs (`curl`), searching/reading local files & PDFs (`rg`, `pdftotext`, `python3`), launching apps/URLs (`open`), or clipboard (`pbpaste`/`pbcopy`).\n\
+         3. `ax_ui`: PREFERRED for native macOS apps & window switching (`list_windows`, `focus_window`, `snapshot` with refs, `press`, `set_value`).\n\
+         4. `computer` + `inspect_crop`: Visual fallback for canvas/custom UIs, dragging, scrolling, or inspecting pixels. Screenshots are {img_w}x{img_h} px; use macOS CMD shortcuts and batch sequential actions when using `computer`.\n\
+         5. `save_note`: Persist durable user preferences to ~/.moondive/memory.md.\n\
+         Never repeat the exact same failing action more than twice—switch tools or inspect state instead. Stop calling tools and give a concise answer once done."
     );
     let mem = load_memory();
     if !mem.is_empty() {
@@ -1593,6 +1597,7 @@ async fn execute_task<S: UiSink>(
         Some(f) => f,
         None => capturer.capture(opts.patches, opts.image_format())?,
     };
+    let mut ax_session = AxSession::new();
     client.set_instructions(build_instructions(frame.img_w, frame.img_h));
     let mut next_input = user_text_message(prompt);
     let mut sent_image_this_turn = false;
@@ -1671,7 +1676,8 @@ async fn execute_task<S: UiSink>(
         let mut captured_new_image = false;
 
         for fc in &function_calls {
-            let (item, log_line) = handle_function_call(fc, capturer, &frame)?;
+            let (item, log_line) =
+                handle_function_call(fc, capturer, &frame, &mut ax_session, opts, sink).await?;
             sink.on_tool_log(&log_line);
             outputs.push(item);
             total_actions += 1;
@@ -1752,26 +1758,158 @@ async fn execute_task<S: UiSink>(
     bail!("reached max steps ({}) without completion", opts.max_steps)
 }
 
-fn handle_function_call(
+async fn handle_function_call<S: UiSink>(
     fc: &FunctionCall,
     capturer: &mut ScreenCapturer,
     frame: &CapturedFrame,
+    ax_session: &mut AxSession,
+    opts: &RunArgs,
+    sink: &mut S,
 ) -> Result<(Value, String)> {
-    let args: Value = serde_json::from_str(&fc.arguments).unwrap_or(Value::Object(Default::default()));
+    let args: Value =
+        serde_json::from_str(&fc.arguments).unwrap_or(Value::Object(Default::default()));
     match fc.name.as_str() {
-        "inspect_ui" => {
-            let max_nodes = args
-                .get("max_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(100) as usize;
-            let snapshot = inspect_focused_ui(frame.mapper, max_nodes);
-            let count = snapshot.nodes.len();
-            let app = snapshot.app_name.clone();
-            let text = snapshot.format_compact();
+        "browser" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("snapshot");
+            if opts.dry_run && matches!(action, "navigate" | "select_tab" | "click" | "fill" | "eval_js") {
+                let msg = format!("[dry-run] skipped browser({action})");
+                return Ok((
+                    function_call_output_text_item(&fc.call_id, &msg),
+                    msg,
+                ));
+            }
+            let out = match tools::execute_browser_tool(&args) {
+                Ok(s) => s,
+                Err(err) => format!("browser error: {err:#}"),
+            };
             Ok((
-                function_call_output_text_item(&fc.call_id, &text),
-                format!("inspect_ui({app:?} -> {count} elements)"),
+                function_call_output_text_item(&fc.call_id, &out),
+                format!("browser({action})"),
             ))
+        }
+        "run_shell" => {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(15);
+            if command.is_empty() {
+                return Ok((
+                    function_call_output_text_item(&fc.call_id, "error: empty shell command"),
+                    "run_shell(empty)".into(),
+                ));
+            }
+            if opts.dry_run {
+                let msg = format!("[dry-run] skipped run_shell({command:?})");
+                return Ok((function_call_output_text_item(&fc.call_id, &msg), msg));
+            }
+            if opts.confirm_destructive
+                && let Some(reason) = tools::classify_destructive_shell(command)
+            {
+                let prompt = format!("{reason}: {command}");
+                if !sink.confirm(&prompt).await? {
+                    let msg = format!("denied by user ({reason})");
+                    return Ok((
+                        function_call_output_text_item(&fc.call_id, &msg),
+                        format!("run_shell(denied: {command:?})"),
+                    ));
+                }
+            }
+            let out = match tools::run_shell_command(command, timeout_secs) {
+                Ok(s) => s,
+                Err(err) => format!("run_shell error: {err:#}"),
+            };
+            let short: String = command.chars().take(60).collect();
+            Ok((
+                function_call_output_text_item(&fc.call_id, &out),
+                format!("run_shell({short:?})"),
+            ))
+        }
+        "ax_ui" | "inspect_ui" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("snapshot");
+            match action {
+                "list_windows" => {
+                    let wins = list_windows();
+                    let text = format_windows(&wins);
+                    Ok((
+                        function_call_output_text_item(&fc.call_id, &text),
+                        format!("ax_ui(list_windows -> {})", wins.len()),
+                    ))
+                }
+                "focus_window" => {
+                    let target = args
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let out = if opts.dry_run {
+                        format!("[dry-run] focus_window({target:?})")
+                    } else {
+                        match focus_app_or_window(target) {
+                            Ok(s) => s,
+                            Err(err) => format!("focus_window error: {err:#}"),
+                        }
+                    };
+                    Ok((
+                        function_call_output_text_item(&fc.call_id, &out),
+                        format!("ax_ui(focus_window {target:?})"),
+                    ))
+                }
+                "press" => {
+                    let ref_id = args.get("ref").and_then(Value::as_str).unwrap_or("");
+                    let out = if opts.dry_run {
+                        format!("[dry-run] ax_ui press({ref_id:?})")
+                    } else {
+                        match ax_session.press(ref_id) {
+                            Ok(s) => s,
+                            Err(err) => format!("ax_ui press error: {err:#}"),
+                        }
+                    };
+                    Ok((
+                        function_call_output_text_item(&fc.call_id, &out),
+                        format!("ax_ui(press {ref_id})"),
+                    ))
+                }
+                "set_value" => {
+                    let ref_id = args.get("ref").and_then(Value::as_str).unwrap_or("");
+                    let val = args.get("value").and_then(Value::as_str).unwrap_or("");
+                    let out = if opts.dry_run {
+                        format!("[dry-run] ax_ui set_value({ref_id:?}, {val:?})")
+                    } else {
+                        match ax_session.set_value(ref_id, val) {
+                            Ok(s) => s,
+                            Err(err) => format!("ax_ui set_value error: {err:#}"),
+                        }
+                    };
+                    Ok((
+                        function_call_output_text_item(&fc.call_id, &out),
+                        format!("ax_ui(set_value {ref_id})"),
+                    ))
+                }
+                _ => {
+                    let max_nodes = args
+                        .get("max_nodes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(100) as usize;
+                    let snapshot = ax_session.snapshot(frame.mapper, max_nodes);
+                    let count = snapshot.nodes.len();
+                    let app = snapshot.app_name.clone();
+                    let text = snapshot.format_compact();
+                    Ok((
+                        function_call_output_text_item(&fc.call_id, &text),
+                        format!("ax_ui(snapshot {app:?} -> {count} elements)"),
+                    ))
+                }
+            }
         }
         "inspect_crop" => {
             let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);

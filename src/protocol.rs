@@ -21,16 +21,63 @@ pub fn default_tools() -> Vec<ToolDef> {
     vec![
         ToolDef::Computer,
         ToolDef::Function {
-            name: "inspect_ui".into(),
-            description: "Inspect the macOS Accessibility (AX) tree of the currently focused window. Returns interactive buttons, text fields, tabs, and exact center coordinates in screenshot image pixels. Use this when UI elements are tiny, ambiguous, or need exact text/values.".into(),
+            name: "browser".into(),
+            description: "Control the user's live macOS browser (Brave, Chrome, Arc, or Safari) directly at the DOM/tab level. PREFERRED over pixel-clicking for web apps, React/search inputs, reading page text, and navigating URLs. Actions: `tabs` (list open tabs), `navigate` (go to URL, optionally new_tab), `select_tab` (switch window/tab index), `snapshot` (returns active URL, title, page text excerpt, and numbered interactive DOM refs e1..e90), `click` (click by ref, selector, or text), `fill` (React-safe input fill by ref or selector with readback verification and optional submit=true), `eval_js` (run JS expression in active tab).".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "max_nodes": {
-                        "type": "integer",
-                        "description": "Maximum elements to return (default 100, max 200)"
-                    }
+                    "action": {
+                        "type": "string",
+                        "enum": ["tabs", "navigate", "select_tab", "snapshot", "click", "fill", "eval_js"]
+                    },
+                    "browser": {
+                        "type": "string",
+                        "description": "Optional browser name ('Brave Browser', 'Google Chrome', 'Arc', 'Safari'). Auto-detected if omitted."
+                    },
+                    "url": { "type": "string", "description": "Target URL for action='navigate'" },
+                    "new_tab": { "type": "boolean", "description": "Open in a new tab for action='navigate'" },
+                    "window_index": { "type": "integer", "description": "1-based window index for action='select_tab'" },
+                    "tab_index": { "type": "integer", "description": "1-based tab index for action='select_tab'" },
+                    "ref": { "type": "string", "description": "Element ref from snapshot (e.g. 'e12') for click/fill" },
+                    "selector": { "type": "string", "description": "Optional CSS selector fallback for click/fill" },
+                    "text": { "type": "string", "description": "Visible text substring fallback for action='click'" },
+                    "value": { "type": "string", "description": "Text value to enter for action='fill'" },
+                    "submit": { "type": "boolean", "description": "Press Enter / submit form after fill (default false)" },
+                    "js": { "type": "string", "description": "JavaScript expression to evaluate for action='eval_js'" }
                 },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef::Function {
+            name: "run_shell".into(),
+            description: "Run a macOS zsh command directly (fast, <300ms). PREFERRED for querying public web APIs (curl), searching/reading local files & PDFs (rg, pdftotext, python3), opening apps/URLs (`open -a ...`, `open https://...`), and reading/writing clipboard (`pbpaste`, `pbcopy`). Destructive commands require user confirmation.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run via /bin/zsh -lc" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 15, max 60)" }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef::Function {
+            name: "ax_ui".into(),
+            description: "Inspect and directly drive native macOS app Accessibility (AX) trees & windows. Actions: `list_windows` (all visible windows front-to-back), `focus_window` (activate an app or window by name/title), `snapshot` (enables Chromium/Electron AX tree and returns numbered refs e1..eN with roles, labels, values, and image coordinates), `press` (AXPress a ref directly without moving mouse), `set_value` (set AXValue on a text field ref with readback).".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["snapshot", "press", "set_value", "list_windows", "focus_window"]
+                    },
+                    "ref": { "type": "string", "description": "Element ref from snapshot (e.g. 'e7') for press/set_value" },
+                    "value": { "type": "string", "description": "Text value for action='set_value'" },
+                    "target": { "type": "string", "description": "App name or window title substring for action='focus_window'" },
+                    "max_nodes": { "type": "integer", "description": "Max elements for action='snapshot' (default 100, max 200)" }
+                },
+                "required": ["action"],
                 "additionalProperties": false
             }),
         },
