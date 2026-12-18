@@ -399,7 +399,7 @@ final class ParakeetAudioCapture {
         lastSpeechTime = 0
         isListening = true
         let modeLabel = streamToRustVad
-            ? "Listening (Parakeet + Silero + Smart Turn)…"
+            ? "Listening (Parakeet + Silero VAD)…"
             : "Listening continuously (Parakeet TDT v3)…"
         HudLogger.shared.write(tag: "VAD", "mic started streamToRustVad=\(streamToRustVad)")
         onStateChange?(true, modeLabel)
@@ -1041,16 +1041,21 @@ final class MoondiveAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDel
             }
 
         case "stt_ready":
+            let sileroVad = ev["silero_vad"] as? Bool ?? false
             let smartTurn = ev["smart_turn"] as? Bool ?? false
             parakeetAvailable = true
             useParakeet = true
-            parakeetCapture?.streamToRustVad = smartTurn
+            parakeetCapture?.streamToRustVad = sileroVad
             sttToggleItem.title = smartTurn
                 ? "STT Engine: Parakeet + Smart Turn v3.2"
-                : "STT Engine: Parakeet TDT v3 (Local ONNX)"
+                : (sileroVad
+                    ? "STT Engine: Parakeet TDT v3 + Silero VAD"
+                    : "STT Engine: Parakeet TDT v3 (Local ONNX)")
             statusLabel.stringValue = smartTurn
                 ? "Parakeet + Smart Turn v3.2 ready — listening…"
-                : "Parakeet ready — listening…"
+                : (sileroVad
+                    ? "Parakeet + Silero VAD ready — listening…"
+                    : "Parakeet ready — listening…")
             if !didAutoStartMic {
                 didAutoStartMic = true
                 startActiveVoiceIfNeeded()

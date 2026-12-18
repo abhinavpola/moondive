@@ -205,9 +205,9 @@ struct RunArgs {
     #[arg(long)]
     no_mouse_preempt: bool,
 
-    /// Disable Smart Turn v3.2 semantic hold checks and use pure fast Silero VAD endpointing (180ms).
+    /// Enable opt-in Smart Turn v3.2 semantic hold detection (off by default for lowest latency).
     #[arg(long)]
-    no_smart_turn: bool,
+    smart_turn: bool,
 
     /// Maximum model turns per task.
     #[arg(long, default_value_t = 30)]
@@ -1055,7 +1055,7 @@ async fn cmd_agent(opts: RunArgs) -> Result<()> {
         .and_then(|d| stt::resolve_installed_model_dir(&d))
         .is_some();
     let silero_installed = turn::is_silero_installed();
-    let use_smart_turn = !opts.no_smart_turn && turn::are_turn_models_installed();
+    let use_smart_turn = opts.smart_turn && turn::are_turn_models_installed();
 
     // Dedicated Parakeet STT worker thread (runs speculatively in parallel with VAD + Smart Turn)
     let busy_stt = busy.clone();
@@ -1085,8 +1085,8 @@ async fn cmd_agent(opts: RunArgs) -> Result<()> {
             emit_ipc(serde_json::json!({
                 "ev": "stt_ready",
                 "engine": "parakeet-tdt-v3-int8",
-                "smart_turn": silero_installed,
-                "smart_turn_model": use_smart_turn,
+                "silero_vad": silero_installed,
+                "smart_turn": use_smart_turn,
             }));
         }
 
@@ -1331,7 +1331,8 @@ async fn cmd_agent(opts: RunArgs) -> Result<()> {
         "img_h": initial_frame.img_h,
         "backend": capturer.backend_name(),
         "stt_parakeet": parakeet_installed,
-        "stt_smart_turn": silero_installed,
+        "stt_silero_vad": silero_installed,
+        "stt_smart_turn": use_smart_turn,
         "perm_screen": macos::has_screen_recording_permission(),
         "perm_ax": macos::has_accessibility_permission(),
     }));
